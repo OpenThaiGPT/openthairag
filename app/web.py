@@ -66,6 +66,11 @@ bge_tokenizer = AutoTokenizer.from_pretrained("BAAI/bge-m3")
 logger.info("Successfully Load BAAI/bge-m3 embedding and tokenizer.")
 logger.info("Now it is ready to serve.")
 
+# Escape a value for use inside a single-quoted string in a Milvus filter expression,
+# so user input cannot close the string and change the expression.
+def escape_milvus_string(value):
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
 # Function to generate embeddings
 def generate_embedding(text):
     inputs = bge_tokenizer(text, return_tensors="pt", padding=True, truncation=True)
@@ -158,6 +163,11 @@ def delete_documents(doc_id):
             delete_result = collection.delete(expr="id >= 0")
             message = "All documents deleted successfully"
         else:
+            # Document ids are INT64; reject anything else so it can't alter the filter expression
+            try:
+                doc_id = int(doc_id)
+            except ValueError:
+                return jsonify({"error": "doc_id must be an integer or '*'"}), 400
             # Delete specific document
             delete_result = collection.delete(expr=f"id == {doc_id}")
             message = f"Document with id {doc_id} deleted successfully"
@@ -183,15 +193,22 @@ def list_documents():
     try:
         # Get query parameters
         query = request.args.get('query', '')
-        limit = min(int(request.args.get('limit', 10)), 16384)  # Default 10, max 16384
-        offset = max(0, int(request.args.get('offset', 0)))  # Ensure non-negative offset
+        try:
+            limit = min(int(request.args.get('limit', 10)), 16384)  # Default 10, max 16384
+            offset = max(0, int(request.args.get('offset', 0)))  # Ensure non-negative offset
+        except ValueError:
+            return jsonify({"error": "limit and offset must be integers"}), 400
+        if limit < 1:
+            return jsonify({"error": "limit must be at least 1"}), 400
+        if offset >= 16384:
+            return jsonify({"error": "offset must be less than 16384"}), 400
 
         # Ensure (offset + limit) is within Milvus range
         if offset + limit > 16384:
             limit = 16384 - offset
 
         # Prepare the search expression
-        expr = f"text like '%{query}%'" if query else ""
+        expr = f"text like '%{escape_milvus_string(query)}%'" if query else ""
 
         # Query entities in the collection
         results = collection.query(
