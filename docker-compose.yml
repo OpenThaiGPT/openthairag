@@ -3,6 +3,8 @@ version: '3'
 services:
   web:
     build: .
+    # Restart if the app starts before Milvus is accepting connections
+    restart: on-failure
     ports:
       - "5001:5000"
     volumes:

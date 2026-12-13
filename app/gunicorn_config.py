@@ -1,4 +1,5 @@
 # Gunicorn configuration file
+import os
 
 # Bind address and port
 bind = "0.0.0.0:5000"
@@ -6,11 +7,13 @@ bind = "0.0.0.0:5000"
 # Number of worker processes
 workers = 1
 
-# Number of threads per worker
-threads = 1
+# Number of threads per worker. One worker keeps a single copy of the
+# embedding model in memory; threads let a slow or streaming LLM request
+# run without blocking every other request.
+threads = int(os.environ.get("GUNICORN_THREADS", "4"))
 
 # Worker class
-worker_class = "sync"
+worker_class = "gthread"
 
 # Timeout for worker processes
 timeout = 120

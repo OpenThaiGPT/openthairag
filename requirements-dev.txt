@@ -1,0 +1,5 @@
+pytest
+flask
+numpy
+scikit-learn
+requests

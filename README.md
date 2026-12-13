@@ -49,14 +49,14 @@ To install and run OpenThaiRAG using Docker Compose, follow these steps:
    - Start the MinIO service
    - Link all services together as defined in the docker-compose.yml file
 
-4. Once all containers are up and running, the OpenThaiRAG API will be available at `http://localhost:5000`.
+4. Once all containers are up and running, the OpenThaiRAG API will be available at `http://localhost:5001`.
 
 5. To stop the services, run:
    ```
    docker-compose down
    ```
 
-Note: Ensure that port 5000 is available on your host machine, as it's used to expose the web service. Also, verify that you have sufficient disk space for the Milvus, etcd, and MinIO data volumes.
+Note: Ensure that port 5001 is available on your host machine, as it's used to expose the web service. Also, verify that you have sufficient disk space for the Milvus, etcd, and MinIO data volumes.
 
 For production deployments, it's recommended to adjust the environment variables and security settings in the docker-compose.yml file according to your specific requirements.
 
@@ -100,8 +100,8 @@ To insert new documents into the RAG system, you can use the `index_docs.py` scr
 
    This script will:
    - Read all .txt files in the `/docs` directory.
-   - Split each document into chunks of maximum 200 characters, including the title in each chunk.
-   - Send each chunk to the indexing endpoint (http://localhost:5000/index by default).
+   - Split each document into chunks of maximum 1000 characters, including the title in each chunk.
+   - Send each chunk to the indexing endpoint (http://localhost:5001/index by default; set the `INDEX_URL` environment variable to change it).
 
 3. Monitor the indexing process:
    - The script will log information about each indexed file.
@@ -188,7 +188,7 @@ Note: Some parameters may not be applicable depending on the specific model and 
 ### via API: Non-Streaming
 ```bash
 >>>Request
-curl --location 'http://localhost:5000/completions' \
+curl --location 'http://localhost:5001/completions' \
 --header 'Content-Type: application/json' \
 --data '{
     "prompt": "วัดพระแก้ว กทม. คืออะไร",
@@ -223,7 +223,7 @@ curl --location 'http://localhost:5000/completions' \
 ### via API: Streaming
 ```bash
 >>>Request
-curl --location 'http://localhost:5000/completions' \
+curl --location 'http://localhost:5001/completions' \
 --header 'Content-Type: application/json' \
 --data '{
     "prompt": "วัดพระแก้ว กทม. คืออะไร",
@@ -257,7 +257,7 @@ To use the OpenAI library to get RAG responses, you can follow these steps:
    ```python
    import openai
 
-   openai.api_base = "http://127.0.0.1:5000"
+   openai.api_base = "http://127.0.0.1:5001"
    openai.api_key = "dummy"  # vLLM doesn't require a real API key
    ```
 

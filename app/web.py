@@ -6,9 +6,11 @@ from sklearn.metrics.pairwise import cosine_similarity
 import requests
 import json
 import os
+import re
+import threading
 import numpy as np
 import logging
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', force=True)
+logging.basicConfig(level=os.environ.get('LOG_LEVEL', 'INFO').upper(), format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', force=True)
 logger = logging.getLogger(__name__)
 
 logger.info("Logger initialized for Flask application")
@@ -17,6 +19,8 @@ logger.info("Logger initialized for Flask application")
 MILVUS_HOST = os.environ.get('MILVUS_HOST', 'milvus')
 MILVUS_PORT = os.environ.get('MILVUS_PORT', '19530')
 VLLM_HOST = os.environ.get('VLLM_HOST', 'https://api.aieat.or.th')
+# Seconds to wait for the LLM server (connect, and between streamed chunks)
+VLLM_TIMEOUT = float(os.environ.get('VLLM_TIMEOUT', '120'))
 
 # Update Milvus connection settings
 connections.connect("default", host=MILVUS_HOST, port=MILVUS_PORT)
@@ -66,12 +70,44 @@ bge_tokenizer = AutoTokenizer.from_pretrained("BAAI/bge-m3")
 logger.info("Successfully Load BAAI/bge-m3 embedding and tokenizer.")
 logger.info("Now it is ready to serve.")
 
+# Fast tokenizers are not safe to call from several threads at once
+# ("Already borrowed"), so embedding is serialized across gunicorn threads.
+_embedding_lock = threading.Lock()
+
 # Function to generate embeddings
 def generate_embedding(text):
     inputs = bge_tokenizer(text, return_tensors="pt", padding=True, truncation=True)
     with torch.no_grad():
         embeddings = bge_model(**inputs).pooler_output
     return embeddings
+
+def embed_text(text):
+    with _embedding_lock:
+        return generate_embedding(text).numpy().flatten().tolist()
+
+def milvus_string_literal(value):
+    """Quote a user value for a Milvus filter expression."""
+    escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+    escaped = escaped.replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+    return f'"{escaped}"'
+
+def escape_like(value):
+    """Make %, _ and \\ match literally inside a Milvus LIKE pattern."""
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+def build_delete_expr(doc_id):
+    if doc_id == '*':
+        return "id >= 0"
+    if not re.fullmatch(r"[0-9]+", doc_id):
+        raise ValueError(f"Invalid document id: {doc_id!r}")
+    return f"id == {int(doc_id)}"
+
+def json_error(message, status):
+    return jsonify({"error": message}), status
+
+def get_json_body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
 
 # Rerank documents based on cosine similarity
 def rerank_documents(query_embedding, document_embeddings):
@@ -93,7 +129,6 @@ def rerank_documents(query_embedding, document_embeddings):
         return []
     
     logger.debug(f"Query embedding shape: {query_embedding.shape}, Document embeddings shape: {document_embeddings.shape}")
-    logger.debug(f"Query embedding: {query_embedding}, Document embeddings: {document_embeddings}")
     
     similarities = cosine_similarity(query_embedding, document_embeddings)
     ranked_documents = sorted(enumerate(similarities.flatten()), key=lambda x: x[1], reverse=True)
@@ -109,14 +144,16 @@ def index():
 def index_text():
     try:
         # Get text from request
-        data = request.get_json()
+        data = get_json_body()
+        if data is None:
+            return json_error("Request body must be a JSON object", 400)
         text = data.get("text")
         
         if not text:
             return jsonify({"error": "No text provided"}), 400
 
         # Generate embedding for the text
-        embedding = generate_embedding(text).numpy().flatten().tolist()
+        embedding = embed_text(text)
 
         # Prepare the entity to be inserted
         entity = {
@@ -129,8 +166,6 @@ def index_text():
         logger.debug(f"Text: {text[:100]}...")  # Log first 100 characters of text
         logger.debug(f"Embedding shape: {np.array(embedding).shape}")
         logger.debug(f"Embedding sample: {embedding[:5]}...")  # Log first 5 elements of embedding
-        # Log the entire entity
-        logger.debug(f"Full entity: {entity}")
 
         # Insert the entity into Milvus
         insert_result = collection.insert([entity])
@@ -153,13 +188,14 @@ def index_text():
 @app.route("/delete/<doc_id>", methods=["DELETE"])
 def delete_documents(doc_id):
     try:
+        expr = build_delete_expr(doc_id)
+    except ValueError as e:
+        return json_error(str(e), 400)
+    try:
+        delete_result = collection.delete(expr=expr)
         if doc_id == '*':
-            # Delete all entities in the collection
-            delete_result = collection.delete(expr="id >= 0")
             message = "All documents deleted successfully"
         else:
-            # Delete specific document
-            delete_result = collection.delete(expr=f"id == {doc_id}")
             message = f"Document with id {doc_id} deleted successfully"
         
         # Log the delete result
@@ -185,13 +221,16 @@ def list_documents():
         query = request.args.get('query', '')
         limit = min(int(request.args.get('limit', 10)), 16384)  # Default 10, max 16384
         offset = max(0, int(request.args.get('offset', 0)))  # Ensure non-negative offset
+    except ValueError:
+        return json_error("limit and offset must be integers", 400)
+    try:
 
         # Ensure (offset + limit) is within Milvus range
         if offset + limit > 16384:
             limit = 16384 - offset
 
         # Prepare the search expression
-        expr = f"text like '%{query}%'" if query else ""
+        expr = f"text like {milvus_string_literal('%' + escape_like(query) + '%')}" if query else ""
 
         # Query entities in the collection
         results = collection.query(
@@ -230,8 +269,12 @@ def list_documents():
 @app.route("/query", methods=["POST"]) #For backward compatability with the previouse release.
 def completions():     
     # Get user query and parameters from request
-    data = request.get_json()
+    data = get_json_body()
+    if data is None:
+        return json_error("Request body must be a JSON object", 400)
     query = data.get("prompt", "")
+    if not isinstance(query, str) or not query:
+        return json_error("No prompt provided", 400)
     stream = data.get("stream", False)
     temperature = data.get("temperature", 0.7)
     max_tokens = data.get("max_tokens", 512)
@@ -248,7 +291,7 @@ def completions():
     logger.debug(f"Top k: {data.get('top_k')}")
     
     # Step 1: Generate query embedding
-    query_embedding = generate_embedding(query).numpy().flatten().tolist()
+    query_embedding = embed_text(query)
     
     # Prepare search parameters
     search_param = {
@@ -278,9 +321,7 @@ def completions():
             if embedding is not None:
                 document_embeddings.append(embedding)
 
-    # Log retrieved documents and document embeddings
-    logger.debug(f"Retrieved documents: {retrieved_documents}")
-    logger.debug(f"Document embeddings: {document_embeddings}")
+    logger.debug(f"Retrieved {len(retrieved_documents)} documents")
 
     # Step 3: Re-rank retrieved documents using BGE reranker
     ranked_indices = rerank_documents(query_embedding, document_embeddings)
@@ -293,46 +334,59 @@ def completions():
     prompt += f"\n\nจงตอบคำถามต่อไปนี้: {query}"
 
     prompt_chatml = f"<|im_start|>system\nคุณคือผู้ช่วยตอบคำถามที่ฉลาดและซื่อสัตย์ {system_prompt}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-    logger.info(f"Prompt: {prompt_chatml}")
+    logger.debug(f"Prompt: {prompt_chatml}")
 
     # Step 5: Generate final response with VLLM
+    payload = {
+        "model": ".",
+        "prompt": prompt_chatml,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "stop": ["<|im_end|>"]
+    }
     if stream:
-        def generate():
-            response = requests.post(
-                f'{VLLM_HOST}/v1/completions',
-                json={
-                    "model": ".",
-                    "prompt": prompt_chatml,
-                    "max_tokens": max_tokens,
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "top_k": top_k,
-                    "stream": True,
-                    "stop": ["<|im_end|>"]
-                },
-                stream=True
-            )
-            for line in response.iter_lines():
-                if line:
-                    # Decode the byte string to a regular string
-                    decoded_line = line.decode('utf-8')
-                    yield f"{decoded_line}\n\n"
-            yield "\n"
-        return Response(generate(), mimetype='text/event-stream')
-    else:
+        payload["stream"] = True
+    try:
         response = requests.post(
             f'{VLLM_HOST}/v1/completions',
-            json={
-                "model": ".",
-                "prompt": prompt_chatml,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
-                "top_k": top_k,
-                "stop": ["<|im_end|>"]
-            }
+            json=payload,
+            stream=bool(stream),
+            timeout=VLLM_TIMEOUT
         )
-        return response.json()
+    except requests.Timeout:
+        logger.error("LLM server timed out")
+        return json_error("LLM server timed out", 504)
+    except requests.RequestException as e:
+        logger.error(f"LLM server request failed: {e}")
+        return json_error("LLM server is unreachable", 502)
+
+    if stream:
+        if response.status_code != 200:
+            response.close()
+            return json_error(f"LLM server returned HTTP {response.status_code}", 502)
+
+        def generate():
+            try:
+                for line in response.iter_lines():
+                    if line:
+                        # Decode the byte string to a regular string
+                        decoded_line = line.decode('utf-8')
+                        yield f"{decoded_line}\n\n"
+                yield "\n"
+            except requests.RequestException as e:
+                logger.error(f"LLM stream interrupted: {e}")
+            finally:
+                response.close()
+        return Response(generate(), mimetype='text/event-stream')
+
+    try:
+        body = response.json()
+    except ValueError:
+        logger.error(f"LLM server returned non-JSON (HTTP {response.status_code}): {response.text[:200]}")
+        return json_error("LLM server returned an invalid response", 502)
+    return jsonify(body), response.status_code
 
 # if __name__ == "__main__":
 #     app.run(host="0.0.0.0", port=5000, debug=False)
